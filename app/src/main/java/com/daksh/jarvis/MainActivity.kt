@@ -1,9 +1,14 @@
 package com.daksh.jarvis
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -23,17 +28,23 @@ import org.vosk.android.StorageService
 import java.io.IOException
 
 class MainActivity : AppCompatActivity(), RecognitionListener {
+
     private lateinit var visualizerView: JarvisVisualizerView
     private lateinit var statusText: TextView
     private lateinit var heardText: TextView
     private lateinit var listenButton: Button
     private lateinit var actions: JarvisActions
+    private lateinit var audioManager: AudioManager
+
+    private var audioFocusRequest: AudioFocusRequest? = null
+    private var hasAudioFocus = false
 
     private var model: Model? = null
     private var speechService: SpeechService? = null
     private var isListening = false
-    private val uiHandler = Handler(Looper.getMainLooper())
+    private var isHandlingCommand = false
 
+    private val uiHandler = Handler(Looper.getMainLooper())
     private val requiredPermissions = arrayOf(
         Manifest.permission.RECORD_AUDIO,
         Manifest.permission.CALL_PHONE,
@@ -42,6 +53,7 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         actions = JarvisActions(this)
         buildSimpleHud()
 
@@ -55,7 +67,7 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
 
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
-        if (model != null && !isListening) {
+        if (model != null && !isListening && !isHandlingCommand) {
             startListening()
         }
     }
@@ -131,7 +143,9 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == 1001 && grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }) {
+        if (requestCode == 1001 && grantResults.isNotEmpty() &&
+            grantResults.all { it == PackageManager.PERMISSION_GRANTED }
+        ) {
             initOfflineModel()
         } else {
             statusText.text = "Microphone, Phone & Contacts permissions are required."
@@ -155,9 +169,48 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
         )
     }
 
+    private fun requestMicAudioFocus() {
+        if (hasAudioFocus) return
+        val result = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+                .setAudioAttributes(attrs)
+                .setAcceptsDelayedFocusGain(false)
+                .setOnAudioFocusChangeListener { }
+                .build()
+            audioFocusRequest = req
+            audioManager.requestAudioFocus(req)
+        } else {
+            @Suppress("DEPRECATION")
+            audioManager.requestAudioFocus(
+                null,
+                AudioManager.STREAM_MUSIC,
+                AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE
+            )
+        }
+        hasAudioFocus = (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+    }
+
+    private fun abandonMicAudioFocus() {
+        if (!hasAudioFocus) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            audioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+            audioFocusRequest = null
+        } else {
+            @Suppress("DEPRECATION")
+            audioManager.abandonAudioFocus(null)
+        }
+        hasAudioFocus = false
+    }
+
     private fun startListening() {
         val activeModel = model ?: return
+        if (isHandlingCommand) return
         try {
+            requestMicAudioFocus()
             val recognizer = Recognizer(activeModel, 16000.0f)
             speechService = SpeechService(recognizer, 16000.0f)
             speechService?.startListening(this)
@@ -166,6 +219,7 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
             statusText.text = "Listening..."
             visualizerView.setState(speaking = false, listening = true)
         } catch (e: IOException) {
+            abandonMicAudioFocus()
             statusText.text = "Mic error: ${e.message}"
             visualizerView.setState(speaking = false, listening = false)
         }
@@ -176,9 +230,25 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
         speechService?.shutdown()
         speechService = null
         isListening = false
+        abandonMicAudioFocus()
         listenButton.text = "Speak"
         statusText.text = "Standing by"
         visualizerView.setState(speaking = false, listening = false)
+    }
+
+    private fun handleRecognizedCommand(command: String) {
+        if (isHandlingCommand) return
+        isHandlingCommand = true
+        heardText.text = "Heard: $command"
+
+        // Stop mic first so Jarvis doesn't hear its own voice
+        stopListening()
+        pulseSpeakingBriefly()
+
+        // Slight delay so the mic fully releases before TTS speaks
+        uiHandler.postDelayed({
+            actions.handleCommand(command)
+        }, 180)
     }
 
     private fun pulseSpeakingBriefly() {
@@ -186,10 +256,12 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
         uiHandler.removeCallbacksAndMessages(null)
         uiHandler.postDelayed({
             visualizerView.setState(speaking = false, listening = isListening)
+            isHandlingCommand = false
         }, 2500)
     }
 
     override fun onPartialResult(hypothesis: String?) {
+        if (isHandlingCommand) return
         val text = extractText(hypothesis)
         if (text.isNotEmpty()) {
             heardText.text = text
@@ -199,19 +271,16 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
     override fun onResult(hypothesis: String?) {
         val command = extractText(hypothesis)
         if (command.isNotEmpty()) {
-            heardText.text = "Heard: $command"
-            stopListening()
-            pulseSpeakingBriefly()
-            actions.handleCommand(command)
+            handleRecognizedCommand(command)
         }
     }
 
     override fun onFinalResult(hypothesis: String?) {
         val command = extractText(hypothesis)
         if (command.isNotEmpty()) {
-            heardText.text = "Heard: $command"
-            pulseSpeakingBriefly()
-            actions.handleCommand(command)
+            handleRecognizedCommand(command)
+        } else {
+            stopListening()
         }
     }
 
