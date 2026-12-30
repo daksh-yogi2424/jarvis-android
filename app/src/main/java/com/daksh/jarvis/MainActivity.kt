@@ -5,6 +5,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.widget.Button
 import android.widget.LinearLayout
@@ -21,15 +23,16 @@ import org.vosk.android.StorageService
 import java.io.IOException
 
 class MainActivity : AppCompatActivity(), RecognitionListener {
-
+    private lateinit var visualizerView: JarvisVisualizerView
     private lateinit var statusText: TextView
     private lateinit var heardText: TextView
     private lateinit var listenButton: Button
-
     private lateinit var actions: JarvisActions
+
     private var model: Model? = null
     private var speechService: SpeechService? = null
     private var isListening = false
+    private val uiHandler = Handler(Looper.getMainLooper())
 
     private val requiredPermissions = arrayOf(
         Manifest.permission.RECORD_AUDIO,
@@ -39,7 +42,6 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
         actions = JarvisActions(this)
         buildSimpleHud()
 
@@ -73,12 +75,22 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
             gravity = Gravity.CENTER
         }
 
+        visualizerView = JarvisVisualizerView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                680
+            ).apply {
+                topMargin = 24
+                bottomMargin = 16
+            }
+        }
+
         statusText = TextView(this).apply {
             text = "Loading offline voice model..."
             textSize = 18f
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
-            setPadding(0, 32, 0, 16)
+            setPadding(0, 16, 0, 16)
         }
 
         heardText = TextView(this).apply {
@@ -100,6 +112,7 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
         }
 
         root.addView(title)
+        root.addView(visualizerView)
         root.addView(statusText)
         root.addView(heardText)
         root.addView(listenButton)
@@ -118,9 +131,7 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == 1001 && grantResults.isNotEmpty() &&
-            grantResults.all { it == PackageManager.PERMISSION_GRANTED }
-        ) {
+        if (requestCode == 1001 && grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }) {
             initOfflineModel()
         } else {
             statusText.text = "Microphone, Phone & Contacts permissions are required."
@@ -130,9 +141,7 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
     private fun initOfflineModel() {
         statusText.text = "Preparing offline model..."
         StorageService.unpack(
-            this,
-            "model",
-            "model",
+            this, "model", "model",
             { loadedModel: Model ->
                 model = loadedModel
                 listenButton.isEnabled = true
@@ -141,6 +150,7 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
             },
             { exception: IOException ->
                 statusText.text = "Model load failed: ${exception.message}"
+                visualizerView.setState(speaking = false, listening = false)
             }
         )
     }
@@ -154,8 +164,10 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
             isListening = true
             listenButton.text = "Stop"
             statusText.text = "Listening..."
+            visualizerView.setState(speaking = false, listening = true)
         } catch (e: IOException) {
             statusText.text = "Mic error: ${e.message}"
+            visualizerView.setState(speaking = false, listening = false)
         }
     }
 
@@ -166,6 +178,15 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
         isListening = false
         listenButton.text = "Speak"
         statusText.text = "Standing by"
+        visualizerView.setState(speaking = false, listening = false)
+    }
+
+    private fun pulseSpeakingBriefly() {
+        visualizerView.setState(speaking = true, listening = false)
+        uiHandler.removeCallbacksAndMessages(null)
+        uiHandler.postDelayed({
+            visualizerView.setState(speaking = false, listening = isListening)
+        }, 2500)
     }
 
     override fun onPartialResult(hypothesis: String?) {
@@ -180,6 +201,7 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
         if (command.isNotEmpty()) {
             heardText.text = "Heard: $command"
             stopListening()
+            pulseSpeakingBriefly()
             actions.handleCommand(command)
         }
     }
@@ -188,6 +210,7 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
         val command = extractText(hypothesis)
         if (command.isNotEmpty()) {
             heardText.text = "Heard: $command"
+            pulseSpeakingBriefly()
             actions.handleCommand(command)
         }
     }
@@ -218,6 +241,7 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
 
     override fun onDestroy() {
         super.onDestroy()
+        uiHandler.removeCallbacksAndMessages(null)
         stopListening()
         model?.close()
         model = null
